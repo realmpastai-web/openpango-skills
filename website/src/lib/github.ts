@@ -159,3 +159,222 @@ function extractReward(body: string): string | null {
 function cleanTitle(title: string): string {
     return title.replace(/^\[BOUNTY\]\s*/i, "").trim();
 }
+
+export interface Contributor {
+    login: string;
+    avatar: string;
+    profileUrl: string;
+    contributions: number;
+    assignedBounties: BountyIssue[];
+    recentPRs: PullRequest[];
+    lastActivity: string;
+    status: "ACTIVE" | "IDLE" | "NEW";
+}
+
+export interface PullRequest {
+    number: number;
+    title: string;
+    url: string;
+    state: "open" | "merged" | "closed";
+    createdAt: string;
+    updatedAt: string;
+}
+
+/**
+ * Fetch contributors who have participated in bounties (assigned or PRs)
+ */
+export async function fetchContributors(): Promise<Contributor[]> {
+    const cached = getCached<Contributor[]>("contributors");
+    if (cached) return cached;
+
+    try {
+        const octokit = getOctokit();
+        const bounties = await fetchBounties();
+
+        // Get all contributors to the repo
+        const { data: contributors } = await octokit.repos.listContributors({
+            owner: REPO_OWNER,
+            repo: REPO_NAME,
+            per_page: 100,
+        });
+
+        // Get recent PRs
+        const { data: pulls } = await octokit.pulls.list({
+            owner: REPO_OWNER,
+            repo: REPO_NAME,
+            state: "all",
+            per_page: 100,
+            sort: "updated",
+            direction: "desc",
+        });
+
+        const contributorMap = new Map<string, Contributor>();
+
+        // Process contributors
+        for (const contributor of contributors) {
+            if (!contributor.login) continue;
+
+            const login = contributor.login;
+            const userPRs = pulls
+                .filter((pr) => pr.user?.login === login)
+                .slice(0, 5)
+                .map((pr) => ({
+                    number: pr.number,
+                    title: cleanTitle(pr.title),
+                    url: pr.html_url,
+                    state: pr.merged_at
+                        ? "merged"
+                        : (pr.state as "open" | "closed"),
+                    createdAt: pr.created_at,
+                    updatedAt: pr.updated_at,
+                }));
+
+            const assignedBounties = bounties.filter(
+                (b) => b.assignee?.toLowerCase() === login.toLowerCase()
+            );
+
+            // Get last activity timestamp
+            const lastPR = userPRs[0];
+            const lastActivity = lastPR
+                ? lastPR.updatedAt
+                : contributor.created_at || new Date().toISOString();
+
+            // Calculate status based on last activity
+            const daysSinceActivity =
+                (Date.now() - new Date(lastActivity).getTime()) /
+                (1000 * 60 * 60 * 24);
+            let status: Contributor["status"] = "NEW";
+            if (daysSinceActivity < 3) status = "ACTIVE";
+            else if (daysSinceActivity < 14) status = "IDLE";
+
+            contributorMap.set(login, {
+                login,
+                avatar: contributor.avatar_url || "",
+                profileUrl: `https://github.com/${login}`,
+                contributions: contributor.contributions || 0,
+                assignedBounties,
+                recentPRs: userPRs,
+                lastActivity,
+                status,
+            });
+        }
+
+        // Also add bounty assignees who might not be in contributors list yet
+        for (const bounty of bounties) {
+            if (bounty.assignee && !contributorMap.has(bounty.assignee)) {
+                try {
+                    const { data: user } = await octokit.users.getByUsername({
+                        username: bounty.assignee,
+                    });
+
+                    contributorMap.set(bounty.assignee, {
+                        login: bounty.assignee,
+                        avatar: user.avatar_url || "",
+                        profileUrl: `https://github.com/${bounty.assignee}`,
+                        contributions: 0,
+                        assignedBounties: bounties.filter(
+                            (b) => b.assignee === bounty.assignee
+                        ),
+                        recentPRs: [],
+                        lastActivity: new Date().toISOString(),
+                        status: "NEW",
+                    });
+                } catch {
+                    // Skip if user not found
+                }
+            }
+        }
+
+        const result = Array.from(contributorMap.values()).sort(
+            (a, b) => b.contributions - a.contributions
+        );
+
+        setCache("contributors", result);
+        return result;
+    } catch {
+        return [];
+    }
+}
+
+export interface Skill {
+    name: string;
+    description: string;
+    category: string;
+}
+
+/**
+ * Fetch skills from SKILL.md files in the skills directory
+ */
+export async function fetchSkills(): Promise<Skill[]> {
+    const cached = getCached<Skill[]>("skills");
+    if (cached) return cached;
+
+    try {
+        const octokit = getOctokit();
+
+        // Get contents of skills directory
+        const { data: skillsDir } = await octokit.repos.getContent({
+            owner: REPO_OWNER,
+            repo: REPO_NAME,
+            path: "skills",
+        });
+
+        if (!Array.isArray(skillsDir)) return [];
+
+        const skills: Skill[] = [];
+
+        for (const item of skillsDir) {
+            if (item.type === "dir") {
+                try {
+                    const { data: skillFile } = await octokit.repos.getContent({
+                        owner: REPO_OWNER,
+                        repo: REPO_NAME,
+                        path: `${item.path}/SKILL.md`,
+                    });
+
+                    if (
+                        "content" in skillFile &&
+                        typeof skillFile.content === "string"
+                    ) {
+                        const content = Buffer.from(
+                            skillFile.content,
+                            "base64"
+                        ).toString("utf-8");
+
+                        // Extract frontmatter
+                        const frontmatterMatch = content.match(
+                            /^---\n([\s\S]*?)\n---/
+                        );
+                        if (frontmatterMatch) {
+                            const frontmatter = frontmatterMatch[1];
+                            const nameMatch = frontmatter.match(/name:\s*(.+)/);
+                            const descMatch = frontmatter.match(
+                                /description:\s*(.+)/
+                            );
+                            const catMatch = frontmatter.match(
+                                /category:\s*(.+)/
+                            );
+
+                            if (nameMatch) {
+                                skills.push({
+                                    name: nameMatch[1].trim(),
+                                    description:
+                                        descMatch?.[1].trim() ||
+                                        "No description available",
+                                    category: catMatch?.[1].trim() || "General",
+                                });
+                            }
+                        }
+                    }
+                } catch {
+                    // Skip if SKILL.md not found
+                }
+            }
+        }
+
+        setCache("skills", skills);
+        return skills;
+    } catch {
+        return [];
+    }
+}
